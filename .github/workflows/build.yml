@@ -12,7 +12,22 @@ permissions:
 
 jobs:
   build-macos:
-    runs-on: macos-15
+    name: macOS 15 (${{ matrix.cpu }}, ${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - cpu: Apple Silicon
+            runner: macos-15
+            arch: arm64
+            python_arch: arm64
+          - cpu: Intel
+            runner: macos-15-intel
+            arch: x86_64
+            python_arch: x64
+    runs-on: ${{ matrix.runner }}
+    env:
+      MAC_ARCH: ${{ matrix.arch }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -21,29 +36,41 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.11"
-          architecture: arm64
+          architecture: ${{ matrix.python_arch }}
           cache: pip
 
-      - name: Check Apple Silicon and install dependencies
+      - name: Verify runner and Python architecture
         run: |
-          test "$(uname -m)" = arm64
-          python -c 'import platform, sys; sys.exit(0 if platform.machine() == "arm64" else "Expected arm64 Python")'
+          echo "Runner: $(uname -m). Target: $MAC_ARCH"
+          test "$(uname -m)" = "$MAC_ARCH"
+          python - <<'PYTHON'
+          import os
+          import platform
+          expected = os.environ["MAC_ARCH"]
+          actual = platform.machine()
+          if actual != expected:
+              raise SystemExit(f"Expected {expected} Python, got {actual}")
+          print(f"Python architecture verified: {actual}")
+          PYTHON
+
+      - name: Install Python dependencies
+        run: |
           python -m pip install --upgrade pip
           python -m pip install -r requirements.txt
 
-      - name: Build Apple Silicon app
+      - name: Build native macOS app
         run: |
           python build.py
           binary="dist/Mdict Studio Pro.app/Contents/MacOS/Mdict Studio Pro"
           test -x "$binary"
-          lipo "$binary" -verify_arch arm64
+          lipo "$binary" -verify_arch "$MAC_ARCH"
 
       - name: Package and verify the disk image
         shell: bash
         run: |
           set -euo pipefail
           app="Mdict Studio Pro.app"
-          dmg="MdictStudioPro-macOS-arm64.dmg"
+          dmg="MdictStudioPro-macOS-${MAC_ARCH}.dmg"
           stage="$(mktemp -d "$RUNNER_TEMP/dmg-source.XXXXXX")"
           ditto "dist/$app" "$stage/$app"
 
@@ -76,8 +103,8 @@ jobs:
 
       - uses: actions/upload-artifact@v7
         with:
-          name: MdictStudioPro-macOS-arm64
-          path: MdictStudioPro-macOS-arm64.dmg
+          name: MdictStudioPro-macOS-${{ matrix.arch }}
+          path: MdictStudioPro-macOS-${{ matrix.arch }}.dmg
           if-no-files-found: error
           compression-level: 0
 
@@ -169,7 +196,7 @@ jobs:
         with:
           path: artifacts
 
-      - name: Create draft release with all three packages
+      - name: Create draft release with all four packages
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ github.ref_name }}
@@ -178,8 +205,11 @@ jobs:
           fail_on_unmatched_files: true
           files: |
             artifacts/MdictStudioPro-macOS-arm64/MdictStudioPro-macOS-arm64.dmg
+            artifacts/MdictStudioPro-macOS-x86_64/MdictStudioPro-macOS-x86_64.dmg
             artifacts/MdictStudioPro-Windows-x64/MdictStudioPro-Windows-x64.zip
             artifacts/MdictStudioPro-Linux-x64/MdictStudioPro-Linux-x64.tar.gz
           body: |
-            The macOS package is for Apple Silicon (arm64).
-            An Intel Mac build, if available, is attached separately as `MdictStudioPro-macOS-x86_64.dmg`.
+            **Choose your Mac download**
+
+            - Apple Silicon (M-series) uses `MdictStudioPro-macOS-arm64.dmg`.
+            - Intel uses `MdictStudioPro-macOS-x86_64.dmg`.
