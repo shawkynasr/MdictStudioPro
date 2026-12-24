@@ -599,7 +599,7 @@ class PluginWorker(QThread):
 class MdictStudio(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(f"Mdict Studio Pro V2.2.0 · {PACK_REVISION} By (Shawky Nasr)")
+        self.setWindowTitle(f"Mdict Studio Pro V{APP_VERSION} By (Shawky Nasr)")
         self.resize(900, 750)
         
         self.mdict_path = shutil.which("mdict") or "mdict"
@@ -672,7 +672,7 @@ class MdictStudio(QMainWindow):
         msg.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
         
         msg.setText(
-            f"<h3>Mdict Studio Pro V2.2.0 · {PACK_REVISION}</h3>"
+            f"<h3>Mdict Studio Pro V{APP_VERSION}</h3>"
             "<p><b>Author:</b> Shawky Nasr &lt;shawkynasr@126.com&gt;</p>"
             "<p><b>GitHub:</b> <a href='https://github.com/shawkynasr/MdictStudioPro'>Official Repository</a></p>"
         )
