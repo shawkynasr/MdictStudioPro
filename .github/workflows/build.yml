@@ -1,17 +1,57 @@
 name: Build Releases
 
-# Push a version tag to create a draft. Manual runs only build test artifacts.
+# Push a version tag to create a draft. Manual builds can optionally create a draft.
 on:
   push:
     tags:
       - "v*.*.*"
   workflow_dispatch:
+    inputs:
+      create_draft:
+        description: "Create draft release after all four builds pass"
+        type: boolean
+        required: false
+        default: false
+      release_version:
+        description: "New version for a draft (e.g. v2.1.1). Leave blank for a test build."
+        type: string
+        required: false
+        default: ""
 
 permissions:
   contents: read
 
 jobs:
+  prepare:
+    name: Check release settings
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.settings.outputs.tag }}
+    steps:
+      - id: settings
+        shell: bash
+        env:
+          WANT_DRAFT: ${{ inputs.create_draft }}
+          VERSION: ${{ inputs.release_version }}
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            tag="$GITHUB_REF_NAME"
+          elif [[ "$WANT_DRAFT" == true ]]; then
+            tag="$VERSION"
+            if [[ ! "$tag" =~ ^v[0-9]+[.][0-9]+[.][0-9]+(-[0-9A-Za-z-]+([.][0-9A-Za-z-]+)*)?$ ]]; then
+              echo "::error::Enter a version like v2.1.1 or v2.1.1-rc.1, or untick Create draft release."
+              exit 1
+            fi
+          else
+            echo "Build only. No release will be created." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git check-ref-format "refs/tags/$tag"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
   build-macos:
+    needs: prepare
     name: macOS 15 (${{ matrix.cpu }}, ${{ matrix.arch }})
     strategy:
       fail-fast: false
@@ -109,6 +149,7 @@ jobs:
           compression-level: 0
 
   build-windows:
+    needs: prepare
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
@@ -145,6 +186,7 @@ jobs:
           compression-level: 0
 
   build-linux:
+    needs: prepare
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -186,30 +228,64 @@ jobs:
           compression-level: 0
 
   release:
-    needs: [build-macos, build-windows, build-linux]
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    name: Create draft release
+    needs: [prepare, build-macos, build-windows, build-linux]
+    if: needs.prepare.outputs.tag != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
+    concurrency:
+      group: mdict-draft-${{ needs.prepare.outputs.tag }}
+      cancel-in-progress: false
     steps:
       - uses: actions/download-artifact@v8
         with:
           path: artifacts
 
-      - name: Create draft release with all four packages
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: ${{ github.ref_name }}
-          draft: true
-          generate_release_notes: true
-          fail_on_unmatched_files: true
-          files: |
+      - name: Verify assets and create an unpublished draft
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          files=(
             artifacts/MdictStudioPro-macOS-arm64/MdictStudioPro-macOS-arm64.dmg
             artifacts/MdictStudioPro-macOS-x86_64/MdictStudioPro-macOS-x86_64.dmg
             artifacts/MdictStudioPro-Windows-x64/MdictStudioPro-Windows-x64.zip
             artifacts/MdictStudioPro-Linux-x64/MdictStudioPro-Linux-x64.tar.gz
-          body: |
-            **Choose your Mac download**
+          )
+          for file in "${files[@]}"; do
+            if [[ ! -s "$file" ]]; then
+              echo "::error::Missing or empty package $file"
+              exit 1
+            fi
+          done
 
-            - Apple Silicon (M-series) uses `MdictStudioPro-macOS-arm64.dmg`.
-            - Intel uses `MdictStudioPro-macOS-x86_64.dmg`.
+          # Include unpublished drafts. An API error must stop the job.
+          releases=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq -- "$TAG" <<< "$releases"; then
+            echo "::error::A draft or release already exists for $TAG. No assets were changed."
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            commit=$(gh api "repos/$GH_REPO/commits/$TAG" --jq '.sha')
+            if [[ "$commit" != "$GITHUB_SHA" ]]; then
+              echo "::error::The tag no longer points to this build."
+              exit 1
+            fi
+            target=(--verify-tag)
+          else
+            refs=$(gh api "repos/$GH_REPO/git/matching-refs/tags/$TAG" --jq '.[].ref')
+            if grep -Fxq -- "refs/tags/$TAG" <<< "$refs"; then
+              echo "::error::That tag already exists. Choose a new version for a manual draft."
+              exit 1
+            fi
+            target=(--target "$GITHUB_SHA")
+          fi
+
+          gh release create "$TAG" "${files[@]}" "${target[@]}" \
+            --draft --generate-notes --title "Mdict Studio Pro $TAG" \
+            --notes "Mac users: choose arm64 for Apple Silicon or x86_64 for Intel."
+          echo "Draft created. Review it under [Releases]($GITHUB_SERVER_URL/$GH_REPO/releases)." >> "$GITHUB_STEP_SUMMARY"
