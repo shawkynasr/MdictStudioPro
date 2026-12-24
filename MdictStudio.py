@@ -8,6 +8,16 @@ import inspect
 import importlib.util
 import tempfile
 import io
+import struct
+import locale
+import stat
+import string
+import re
+from contextlib import ExitStack
+import xml.etree.ElementTree as ET
+import zlib
+from codecs import BOM_UTF8, BOM_UTF16_BE, BOM_UTF16_LE
+from html import escape
 from pathlib import Path
 
 from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout, 
@@ -15,72 +25,15 @@ from PyQt6.QtWidgets import (QApplication, QMainWindow, QWidget, QVBoxLayout,
                              QPushButton, QTextEdit, QFileDialog, QCheckBox, 
                              QComboBox, QGroupBox, QFormLayout, QMessageBox, 
                              QProgressBar, QRadioButton, QButtonGroup)
-from PyQt6.QtCore import Qt, QThread, pyqtSignal
+from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QAction
 
 from mdict_utils.__main__ import run as mdict_run
+from mdict_utils.writer import MDictWriter as MDictUtilsWriter
 
 from base_plugin import BaseConverterPlugin
 
-# Custom MDX writer for the "MdxBuilder"-compatible sort option.
-try:
-    from mdict_utils.writer import MDictWriter as MDictUtilsWriter, _OffsetTableEntry, pack_mdx_txt
-    import locale, re, string, functools
-    
-    HAVE_CUSTOM_WRITER = True
-
-    class MDictWriterCustomSort(MDictUtilsWriter):
-        def __init__(self, *args, sort_style="mdict-utils", **kwargs):
-            self._sort_style = sort_style
-            super().__init__(*args, **kwargs)
-
-        def _fold_case(self, word):
-            if self._sort_style == "mdxbuilder":
-                return "".join(chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in word)
-            return word.lower()
-
-        def _build_offset_table(self, items):
-            pattern = '[%s ]+' % string.punctuation
-            regex_strip = re.compile(pattern)
-
-            def mdict_cmp(item1, item2):
-                key1 = self._fold_case(item1['key'])
-                key2 = self._fold_case(item2['key'])
-                if not self._is_mdd:
-                    key1 = regex_strip.sub('', key1)
-                    key2 = regex_strip.sub('', key2)
-                key1 = locale.strxfrm(key1)
-                key2 = locale.strxfrm(key2)
-                if key1 > key2: return 1
-                elif key1 < key2: return -1
-                if len(key1) > len(key2): return -1
-                elif len(key1) < len(key2): return 1
-                key1 = key1.rstrip(string.punctuation)
-                key2 = key2.rstrip(string.punctuation)
-                if key1 > key2: return -1
-                elif key1 < key2: return 1
-                return 0
-
-            items.sort(key=functools.cmp_to_key(mdict_cmp))
-
-            self._offset_table = []
-            offset = 0
-            for record in items:
-                key = record['key']
-                key_enc = key.encode(self._python_encoding)
-                key_null = (key + "\0").encode(self._python_encoding)
-                key_len = len(key_enc) // self._encoding_length
-                self._offset_table.append(_OffsetTableEntry(
-                    key0=record['key'], key=key_enc, key_null=key_null, key_len=key_len,
-                    record_null=record['path'], record_size=record['size'],
-                    record_pos=record['pos'], offset=offset,
-                    encoding=self._python_encoding, is_mdd=self._is_mdd,
-                ))
-                offset += record['size']
-            self._total_record_len = offset
-
-except ImportError:
-    HAVE_CUSTOM_WRITER = False
+PACK_REVISION = "Patch V3"
 
 # ==========================================================
 # PLUGIN MANAGER
@@ -169,14 +122,290 @@ class PluginManager:
 # ==========================================================
 # THREAD WORKERS
 # ==========================================================
+# Packing is scoped to one worker. mdict-utils 1.3.14 normally caches open
+# input handles globally, which can return an older revision after a save.
+MAX_PACK_HEADER_BYTES = 64 * 1024
+SOURCE_ENCODINGS = ("utf-8", "utf-16le", "big5", "gb18030", "gbk")
+DESCRIPTION_ENCODINGS = ("Auto", "Same as source", *SOURCE_ENCODINGS, "utf-16be")
+
+
+def read_pack_description(path, source_encoding, choice="Auto"):
+    if not Path(path).is_file():
+        raise ValueError(f"Missing description file: {path}")
+    with open(path, "rb") as file:
+        raw = file.read(MAX_PACK_HEADER_BYTES * 2 + 1)
+    if len(raw) > MAX_PACK_HEADER_BYTES * 2:
+        raise ValueError("Description is too large for the 64 KiB Studio header. "
+                         "Use a summary and keep the full HTML in a dictionary entry.")
+    if choice == "Same as source":
+        choice = source_encoding
+    for bom, codec in ((BOM_UTF8, "utf-8"), (BOM_UTF16_LE, "utf-16le"),
+                       (BOM_UTF16_BE, "utf-16be")):
+        if raw.startswith(bom):
+            if choice not in ("Auto", codec):
+                raise ValueError(f"Description BOM indicates {codec}. Select Auto or {codec}.")
+            choice, raw = codec, raw[len(bom):]
+            break
+    if choice == "Auto":
+        # Never resolve conflicting valid interpretations just by trying
+        # UTF-8 first. Short BOM-less CJK strings are especially ambiguous.
+        codecs = ["utf-8"]
+        if source_encoding != "utf-8":
+            codecs.append(source_encoding)
+        candidates = {}
+        for codec in codecs:
+            try:
+                text = raw.decode(codec)
+            except UnicodeDecodeError:
+                continue
+            if "\0" not in text:
+                candidates[text] = codec
+        if len(candidates) != 1:
+            raise ValueError("Ambiguous or invalid description encoding. "
+                             "Choose the Description Encoding explicitly.")
+        text = next(iter(candidates))
+        # Some short Chinese UTF-16LE strings are entirely ASCII as bytes.
+        # Ask only for ambiguous bare text, never silently reinterpret it.
+        if (raw.isascii() and not raw.isalnum() and 4 <= len(raw) <= 128
+                and len(raw) % 2 == 0 and not re.search(rb'[\s<>]', raw)):
+            alt = raw.decode("utf-16le", errors="replace")
+            if all("\u3400" <= c <= "\u9fff" for c in alt):
+                raise ValueError("Description may be ASCII or BOM-less UTF-16LE. "
+                                 "Select UTF-8 or UTF-16LE explicitly.")
+    else:
+        text = raw.decode(choice, errors="strict")
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _read_exact(stream, count):
+    data = stream.read(count)
+    if len(data) != count:
+        raise ValueError("Truncated MDX/MDD output.")
+    return data
+
+
+def _header(stream, is_mdd, encoding):
+    size, = struct.unpack(">I", _read_exact(stream, 4))
+    if size > MAX_PACK_HEADER_BYTES:
+        raise ValueError(f"Header is {size:,} bytes including escaped metadata. "
+                         f"Studio allows {MAX_PACK_HEADER_BYTES:,} bytes. "
+                         "Shorten the title or use a summary and store full HTML in an entry.")
+    if size < 4 or size % 2:
+        raise ValueError("Invalid UTF-16LE header length.")
+    data = _read_exact(stream, size)
+    if struct.unpack("<I", _read_exact(stream, 4))[0] != zlib.adler32(data):
+        raise ValueError("Header checksum mismatch.")
+    if data.startswith((BOM_UTF16_BE, BOM_UTF16_LE)) or not data.endswith(b"\0\0"):
+        raise ValueError("Expected BOM-free UTF-16LE and a final NUL.")
+    try:
+        root = ET.fromstring(data[:-2].decode("utf-16le"))
+    except (ET.ParseError, UnicodeError) as error:
+        raise ValueError(f"Invalid title or description XML. Check for control characters. {error}") from error
+    if root.tag != ("Library_Data" if is_mdd else "Dictionary") or len(root) or root.text:
+        raise ValueError("Unexpected metadata structure.")
+    required = {"GeneratedByEngineVersion": "2.0", "RequiredEngineVersion": "2.0",
+                "Encrypted": "No", "Format": "" if is_mdd else "Html",
+                "Encoding": "" if is_mdd else encoding.upper()}
+    if any(root.get(k) != v for k, v in required.items()):
+        raise ValueError("Header does not match the selected dictionary format and encoding.")
+    return data
+
+
+def preview_header(options):
+    # Use the installed serializer, including its date, flags and terminator.
+    buffer = io.BytesIO()
+    MDictUtilsWriter([], **options)._write_header(buffer)
+    buffer.seek(0)
+    return _header(buffer, options["is_mdd"], options["encoding"])
+
+
+def _verify_record_block(file, size, raw_size):
+    if size < 8 or _read_exact(file, 4) != b"\x02\0\0\0":
+        raise ValueError("Invalid zlib record block.")
+    expected, = struct.unpack(">I", _read_exact(file, 4))
+    left = size - 8
+    decoder = zlib.decompressobj()
+    total, checksum = 0, 1
+    while left:
+        chunk = _read_exact(file, min(left, 65536))
+        left -= len(chunk)
+        while chunk:
+            plain = decoder.decompress(chunk, 1024 * 1024)
+            total += len(plain)
+            checksum = zlib.adler32(plain, checksum)
+            if total > raw_size or decoder.unused_data:
+                raise ValueError("Invalid record block boundaries.")
+            chunk = decoder.unconsumed_tail
+    if not decoder.eof or total != raw_size or checksum != expected:
+        raise ValueError("Record length or checksum mismatch.")
+
+
+def verify_output(file, writer, expected_header, encoding, count):
+    """Validate this writer's plaintext v2 output before replacing a destination."""
+    file.seek(0)
+    if _header(file, writer._is_mdd, encoding) != expected_header:
+        raise ValueError("Header changed during packing. Retry the build.")
+    key_header = _read_exact(file, 40)
+    if struct.unpack(">I", _read_exact(file, 4))[0] != zlib.adler32(key_header):
+        raise ValueError("Key section checksum mismatch.")
+    blocks, entries, plain_size, index_size, data_size = struct.unpack(">5Q", key_header)
+    if (not count or entries != count or blocks != len(writer._key_blocks)
+            or plain_size != writer._keyb_index_decomp_size
+            or index_size != len(writer._keyb_index)
+            or _read_exact(file, index_size) != writer._keyb_index):
+        raise ValueError("Invalid key index or entry count.")
+    start = file.tell()
+    for block in writer._key_blocks:
+        expected = block.get_block()
+        if _read_exact(file, len(expected)) != expected:
+            raise ValueError("Key block differs from the compiled source.")
+    if file.tell() - start != data_size:
+        raise ValueError("Invalid key section length.")
+    blocks, entries, index_size, data_size = struct.unpack(">4Q", _read_exact(file, 32))
+    if (entries != count or not blocks or blocks != len(writer._record_blocks)
+            or index_size != blocks * 16 or index_size != len(writer._recordb_index)):
+        raise ValueError("Invalid record count or index length.")
+    index = _read_exact(file, index_size)
+    if index != writer._recordb_index:
+        raise ValueError("Record index mismatch.")
+    start = file.tell()
+    total = 0
+    for size, plain_size in struct.iter_unpack(">QQ", index):
+        _verify_record_block(file, size, plain_size)
+        total += plain_size
+    if file.tell() - start != data_size or file.read(1) or total != writer._total_record_len:
+        raise ValueError("Incorrect record section length.")
+
+
+def _signature(stat):
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+class _JobEntry:
+    """Offset and record interface used by mdict-utils' v2 block builders."""
+    __slots__ = ("offset", "key", "key_null", "key_len", "record_size", "source", "pos", "stamp")
+
+    def __init__(self, item, offset, codec, width):
+        self.offset = offset
+        self.key = item["key"].encode(codec)
+        self.key_null = self.key + bytes(width)
+        self.key_len = len(self.key) // width
+        if not 0 < self.key_len <= 65535:
+            raise ValueError("Key length is outside the MDX v2 range.")
+        self.record_size = item["size"]
+        self.source = item["source"]
+        self.pos = item.get("pos")
+        self.stamp = item.get("stamp")
+
+    def get_record_null(self):
+        if self.pos is None:
+            with open(self.source, "rb") as resource:
+                if _signature(os.fstat(resource.fileno())) != self.stamp:
+                    raise ValueError(f"Resource changed during packing: {self.source}")
+                data = resource.read()
+        else:
+            self.source.seek(self.pos)
+            data = self.source.read(self.record_size - 1) + b"\0"
+        if len(data) != self.record_size:
+            raise ValueError("Source size changed while writing records.")
+        return data
+
+
+class MDictWriterCustomSort(MDictUtilsWriter):
+    def __init__(self, *args, sort_style="mdict-utils", **kwargs):
+        self._sort_style = sort_style
+        super().__init__(*args, **kwargs)
+
+    def _build_offset_table(self, items):
+        strip = re.compile("[%s ]+" % re.escape(string.punctuation))
+        ascii_lower = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
+
+        def sort_key(item):
+            key = item["key"]
+            key = key.translate(ascii_lower) if self._sort_style == "mdxbuilder" else key.lower()
+            return locale.strxfrm(key if self._is_mdd else strip.sub("", key))
+
+        items.sort(key=sort_key)
+        self._offset_table = []
+        offset = 0
+        for item in items:
+            entry = _JobEntry(item, offset, self._python_encoding, self._encoding_length)
+            self._offset_table.append(entry)
+            offset += entry.record_size
+        self._total_record_len = offset
+
+
+def _index_text(path, encoding, stack):
+    source = stack.enter_context(open(path, "rb"))
+    original = _signature(os.fstat(source.fileno()))
+    if encoding in ("utf-16le", "gb18030"):
+        # These input encodings are not accepted as writer labels. Stream
+        # conversion into a private seekable file, retaining line endings.
+        converted = stack.enter_context(tempfile.TemporaryFile(mode="w+b"))
+        text = stack.enter_context(io.TextIOWrapper(source, encoding=encoding, newline=""))
+        for line in text:
+            converted.write(line.encode("utf-8"))
+        converted.seek(0)
+        source, encoding = converted, "utf-8"
+    if encoding == "utf-8" and source.read(3) != BOM_UTF8:
+        source.seek(0)
+    records = []
+    key = None
+    offset = source.tell()
+    for number, raw in enumerate(source, 1):
+        line = raw.decode(encoding, errors="strict")
+        if "\0" in line:
+            raise ValueError(f"Unexpected NUL at line {number}. Check Source Encoding.")
+        value = line.strip()
+        if value == "</>":
+            if key is None or not has_body:
+                raise ValueError(f"Missing headword or definition at line {number}.")
+            records.append(dict(key=key, pos=start, size=offset - start + 1, source=source))
+            key = None
+        elif key is None:
+            if value:
+                key, start, has_body = value, offset + len(raw), False
+        elif value:
+            has_body = True
+        offset += len(raw)
+    if key is not None:
+        raise ValueError(f"Unfinished entry {key[:80]!r}. Add a final </> line.")
+    if not records:
+        raise ValueError("No complete dictionary entries were found.")
+    return records, original
+
+
+def _raise_walk_error(error):
+    raise error
+
+
+def _resources(folder, destination):
+    if not folder.is_dir():
+        raise ValueError(f"Resource directory does not exist: {folder}")
+    items = []
+    for root, _, names in os.walk(folder, onerror=_raise_walk_error):
+        for name in names:
+            path = Path(root) / name
+            if path == destination or (destination.exists() and path.samefile(destination)):
+                continue
+            stamp = path.stat()
+            if not stat.S_ISREG(stamp.st_mode):
+                raise ValueError(f"Invalid resource: {path}")
+            key = "\\" + str(path.relative_to(folder)).replace("/", "\\")
+            items.append(dict(key=key, source=path, size=stamp.st_size, stamp=_signature(stamp)))
+    if not items or not any(item["size"] for item in items):
+        raise ValueError("The resource directory contains no nonempty resources.")
+    return items
+
+
 class PythonPackWorker(QThread):
-    finished = pyqtSignal(str)
+    succeeded = pyqtSignal(str)
     error = pyqtSignal(str)
     log_msg = pyqtSignal(str)
 
     def __init__(self, input_path, output_path, sort_style, is_mdd=False,
-                 encoding="utf-8", title="", description="",
-                 key_size=32*1024, record_size=64*1024):
+                 encoding="utf-8", title="", description_path="",
+                 key_size=32*1024, record_size=64*1024, description_encoding="Auto"):
         super().__init__()
         self.input_path = input_path
         self.output_path = output_path
@@ -184,63 +413,76 @@ class PythonPackWorker(QThread):
         self.is_mdd = is_mdd
         self.encoding = encoding
         self.title = title
-        self.description = description
+        self.description_path = description_path
+        self.description_encoding = description_encoding
         self.key_size = key_size
         self.record_size = record_size
 
-    def _mdd_dictionary_builder(self, dirpath):
-        """Scans directory and builds the specific dictionary structure expected by MDictWriter."""
-        items = []
-        for root, _, files in os.walk(dirpath):
-            for file in files:
-                filepath = os.path.join(root, file)
-                rel_path = os.path.relpath(filepath, dirpath)
-                key = "\\" + rel_path.replace("/", "\\")
-                
-                # The writer expects a dict with these exact keys to read the binary data
-                items.append({
-                    'key': key,
-                    'path': filepath,
-                    'size': os.path.getsize(filepath),
-                    'pos': 0  # Starting at byte 0 of the individual file
-                })
-        return items
-
     def run(self):
         try:
-            self.log_msg.emit("Scanning source resources...")
-            
+            self._pack()
+        except Exception as error:
+            self.error.emit(f"Packing Failed: {error}")
+        else:
+            self.succeeded.emit(("MDD" if self.is_mdd else "MDX") + " Pack Successful!")
+
+    def _pack(self):
+        if not self.input_path or not self.output_path:
+            raise ValueError("Both input and output paths are required.")
+        src = Path(self.input_path).absolute()
+        dst = Path(self.output_path).absolute()
+        if dst.is_symlink():
+            raise ValueError("Select a regular output filename instead of a symbolic link.")
+        original_output = _signature(dst.stat()) if dst.exists() else None
+        for path in (src, self.description_path):
+            if path and dst.exists() and Path(path).exists() and dst.samefile(path):
+                raise ValueError("The destination cannot be an input file.")
+        description = ""
+        metadata_stamp = None
+        if self.description_path:
+            metadata_stamp = _signature(Path(self.description_path).stat())
+            description = read_pack_description(self.description_path, self.encoding, self.description_encoding)
+        encoding = "utf-8" if self.is_mdd or self.encoding in ("utf-16le", "gb18030") else self.encoding
+        options = dict(title=self.title, description=description, encoding=encoding, is_mdd=self.is_mdd,
+                       key_size=self.key_size, record_size=self.record_size)
+        expected = preview_header(options)
+        self.log_msg.emit(f"Serialized header uses {len(expected):,} of {MAX_PACK_HEADER_BYTES:,} bytes.")
+        with ExitStack() as stack:
             if self.is_mdd:
-                # Build the list of file dictionaries manually
-                dictionary_data = self._mdd_dictionary_builder(self.input_path)
+                self.log_msg.emit("Scanning resource directory...")
+                items = _resources(src, dst)
             else:
-                # Use the official library function to handle temporary DB creation for MDX
-                self.log_msg.emit("Compiling text into temporary database...")
-                dictionary_data = pack_mdx_txt(self.input_path, encoding=self.encoding)
+                if not src.is_file():
+                    raise ValueError(f"Missing source text: {src}")
+                if self.encoding != encoding:
+                    self.log_msg.emit(f"Converting {self.encoding} source to UTF-8 for MDX output.")
+                self.log_msg.emit("Checking entries and indexing source text...")
+                items, stamp = _index_text(src, self.encoding, stack)
+            count = len(items)
+            writer = MDictWriterCustomSort(items, sort_style=self.sort_style, **options)
+            if not self.is_mdd:
+                del items
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            self.log_msg.emit(f"Writing and validating staged output for {count:,} entries...")
+            with tempfile.NamedTemporaryFile(mode="w+b", dir=dst.parent, prefix=".mdict-", delete=False) as file:
+                staged = Path(file.name)
+                stack.callback(staged.unlink, missing_ok=True)
+                writer.write(file)
+                verify_output(file, writer, expected, encoding, count)
+                file.flush()
+                os.fsync(file.fileno())
+            if self.is_mdd:
+                for item in items:
+                    if _signature(item["source"].stat()) != item["stamp"]:
+                        raise ValueError(f"Resource changed during packing: {item['source']}")
+            elif _signature(src.stat()) != stamp:
+                raise ValueError("Source changed during packing. Please retry.")
+            if metadata_stamp and _signature(Path(self.description_path).stat()) != metadata_stamp:
+                raise ValueError("Description changed during packing. Please retry.")
+            if dst.is_symlink() or (_signature(dst.stat()) if dst.exists() else None) != original_output:
+                raise ValueError("Destination changed during packing. Please retry.")
+            os.replace(staged, dst)
 
-            self.log_msg.emit("Initializing native packing engine...")
-            
-            writer = MDictWriterCustomSort(
-                dictionary_data, 
-                title=self.title, 
-                description=self.description,
-                key_size=self.key_size, 
-                record_size=self.record_size,
-                encoding=self.encoding, 
-                is_mdd=self.is_mdd,
-                sort_style=self.sort_style
-            )
-
-            kind = "MDD" if self.is_mdd else "MDX"
-            self.log_msg.emit(f"Writing binary {kind} file to {self.output_path}...")
-            
-            with open(self.output_path, "wb") as f:
-                writer.write(f)
-
-            self.finished.emit(f"{kind} Pack Successful!")
-            
-        except Exception as e:
-            self.error.emit(f"Packing Failed: {str(e)}")
 
 class MdictCliWorker(QThread):
     finished = pyqtSignal(str)
@@ -321,7 +563,7 @@ class PluginWorker(QThread):
 class MdictStudio(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Mdict Studio Pro V2 By (Shawky Nasr)")
+        self.setWindowTitle(f"Mdict Studio Pro V2.1 · {PACK_REVISION} By (Shawky Nasr)")
         self.resize(900, 750)
         
         self.mdict_path = shutil.which("mdict") or "mdict"
@@ -363,6 +605,13 @@ class MdictStudio(QMainWindow):
                 self.log_output.append(f"<font color='red'> - <b>{filename}</b>: {err}</font>")
             self.log_output.append("<br>")
 
+    def closeEvent(self, event):
+        if self.active_workers:
+            event.ignore()
+            self.log_output.append("Wait for the current task to finish before closing.")
+            return
+        super().closeEvent(event)
+
     def lock_ui(self):
         """Locks the UI to prevent concurrent operations and race conditions."""
         self.tabs.setEnabled(False)
@@ -387,7 +636,7 @@ class MdictStudio(QMainWindow):
         msg.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
         
         msg.setText(
-            "<h3>Mdict Studio Pro V2.1</h3>"
+            f"<h3>Mdict Studio Pro V2.1 · {PACK_REVISION}</h3>"
             "<p><b>Author:</b> Shawky Nasr &lt;shawkynasr@126.com&gt;</p>"
             "<p><b>GitHub:</b> <a href='https://github.com/shawkynasr/MdictStudioPro'>Official Repository</a></p>"
         )
@@ -549,7 +798,8 @@ class MdictStudio(QMainWindow):
         # --------------------------------
         
         self.pack_encoding = QComboBox()
-        self.pack_encoding.addItems(["utf-8", "utf-16le", "big5", "gb18030", "gbk"])
+        self.pack_encoding.addItems(SOURCE_ENCODINGS)
+        self.pack_encoding.setToolTip("UTF-16LE and GB18030 source files are converted to UTF-8 when packed.")
         
         self.mdd_source_dir = self.create_dir_selector("Select Resource Folder (for MDD)")
         
@@ -565,6 +815,21 @@ class MdictStudio(QMainWindow):
         self.meta_desc = self.create_file_selector("Select Description HTML", "HTML (*.html *.txt)")
         form_meta.addRow("Title:", self.meta_title)
         form_meta.addRow("Description File:", self.meta_desc)
+        self.desc_encoding = QComboBox()
+        self.desc_encoding.addItems(DESCRIPTION_ENCODINGS)
+        self.desc_encoding.setToolTip("For BOM-less legacy files select the description encoding explicitly.")
+        form_meta.addRow("Description Encoding:", self.desc_encoding)
+        self.desc_preview = QLabel("For files without a BOM, select the correct description encoding.")
+        self.desc_preview.setTextFormat(Qt.TextFormat.PlainText)
+        self.desc_preview.setWordWrap(True)
+        form_meta.addRow("Preview:", self.desc_preview)
+        self.preview_timer = QTimer(self)
+        self.preview_timer.setSingleShot(True)
+        self.preview_timer.setInterval(300)
+        self.preview_timer.timeout.connect(self.preview_description)
+        for signal in (self.meta_desc.findChild(QLineEdit).textChanged, self.desc_encoding.currentTextChanged,
+                       self.pack_encoding.currentTextChanged, self.meta_title.textChanged):
+            signal.connect(lambda *_: self.preview_timer.start())
         grp_meta.setLayout(form_meta)
         layout.addWidget(grp_meta)
 
@@ -591,11 +856,6 @@ class MdictStudio(QMainWindow):
         self.sort_style_group.addButton(self.radio_sort_mdictutils, 2) # ID 2
         self.sort_style_group.addButton(self.radio_sort_mdxbuilder, 1) # ID 1
         
-        if not HAVE_CUSTOM_WRITER:
-            self.radio_sort_mdxbuilder.setEnabled(False)
-            self.radio_sort_mdxbuilder.setToolTip("mdict-utils not importable as a library - install via pip to enable")
-            self.radio_sort_mdictutils.setChecked(True) # Force fallback to Unicode if disabled
-            
         sort_layout.addWidget(self.radio_sort_mdictutils)
         sort_layout.addWidget(self.radio_sort_mdxbuilder)
         grp_sort.setLayout(sort_layout)
@@ -816,6 +1076,21 @@ class MdictStudio(QMainWindow):
         QMessageBox.critical(self, "Error", err)
 
     # --- Actions ---
+    def preview_description(self):
+        path = self.meta_desc.text().strip()
+        try:
+            if path and not Path(path).is_file():
+                raise ValueError("Choose an existing description file.")
+            source = self.pack_encoding.currentText()
+            text = read_pack_description(path, source, self.desc_encoding.currentText()) if path else ""
+            options = dict(title=self.meta_title.text().strip(), description=text,
+                           encoding="utf-8" if source in ("utf-16le", "gb18030") else source, is_mdd=False)
+            header = preview_header(options)
+            preview = " ".join(text.split())[:65]
+            self.desc_preview.setText(f"MDX {len(header):,} / {MAX_PACK_HEADER_BYTES:,} bytes  {preview}")
+        except Exception as error:
+            self.desc_preview.setText(str(error)[:180])
+
     def run_pack_mdx(self):
         # 1. Validate Input Source
         src = self.txt_source.text().strip()
@@ -838,104 +1113,43 @@ class MdictStudio(QMainWindow):
         if not dst.lower().endswith(".mdx"):
             dst += ".mdx"
             
-        # 3. Read UI Options
-        selected_style = "mdxbuilder" if self.sort_style_group.checkedId() == 1 else "mdict-utils"
-        encoding = self.pack_encoding.currentText() if hasattr(self, 'pack_encoding') else 'utf-8'
-        title = self.meta_title.text().strip() if hasattr(self, 'meta_title') else ''
-        
-        # Safely read the description path
-        desc_path = self.meta_desc.text().strip() if hasattr(self, 'meta_desc') else ''
+        self.start_pack_worker(src, dst, is_mdd=False)
 
-        # 4. Cleanup Function for Threads
-        def _cleanup_and_finish():
-            if hasattr(self, 'active_workers') and self.pack_worker in self.active_workers:
-                self.active_workers.remove(self.pack_worker)
+    def start_pack_worker(self, src, dst, is_mdd):
+        sort_style = "mdxbuilder" if self.sort_style_group.checkedId() == 1 else "mdict-utils"
+        encoding = self.pack_encoding.currentText()
+        worker = PythonPackWorker(
+            input_path=src,
+            output_path=dst,
+            sort_style=sort_style,
+            is_mdd=is_mdd,
+            encoding=encoding,
+            title=self.meta_title.text().strip(),
+            description_path=self.meta_desc.text().strip(),
+            description_encoding=self.desc_encoding.currentText(),
+        )
+        worker.log_msg.connect(self.log_output.append)
+        worker.succeeded.connect(self.on_pack_success)
+        worker.error.connect(self.on_pack_error)
+
+        def cleanup():
+            if worker in self.active_workers:
+                self.active_workers.remove(worker)
             self.unlock_ui()
 
-        # Initialize temp path before branches to prevent scope errors in cleanup
-        title_temp_path = None
+        worker.finished.connect(cleanup)
+        self.progress.setRange(0, 0)
+        self.active_workers.append(worker)
+        self.lock_ui()
+        worker.start()
 
-        # 5. Branching Logic
-        if HAVE_CUSTOM_WRITER:
-            self.log_output.append(f"Starting native Python MDX packing ({selected_style} sort)...")
-            if hasattr(self, 'progress'):
-                self.progress.setRange(0, 0) # Indeterminate/Processing state
-            
-            # Read HTML content for the native writer
-            desc_content = ""
-            if desc_path and os.path.exists(desc_path):
-                with open(desc_path, "r", encoding=encoding) as f:
-                    desc_content = f.read()
-                    
-            self.pack_worker = PythonPackWorker(
-                input_path=src,      # Corrected keyword
-                output_path=dst,     # Corrected keyword
-                sort_style=selected_style,
-                encoding=encoding,
-                title=title,
-                description=desc_content
-            )
-            
-            self.pack_worker.log_msg.connect(self.log_output.append)
-            self.pack_worker.finished.connect(self.on_pack_success)
-            self.pack_worker.error.connect(self.on_pack_error)
-            
-            # Attach cleanup
-            self.pack_worker.finished.connect(_cleanup_and_finish)
-            self.pack_worker.error.connect(_cleanup_and_finish)
-            
-            if hasattr(self, 'active_workers'):
-                self.active_workers.append(self.pack_worker)
-            
-            self.lock_ui()    
-            self.pack_worker.start()
-            
-        else:
-            self.log_output.append("mdict-utils native import failed. Falling back to Shell mode...")
-            if hasattr(self, 'progress'):
-                self.progress.setRange(0, 0)
-            
-            cmd = ["mdict", "-a", src, dst, "--encoding", encoding]
-            
-            # --title/--description expect FILE PATHS the CLI reads internally,
-            # not literal text - desc_path is already a path (fine as-is), but
-            # title is plain typed text, so write it to a temp file first.
-            title_temp_path = None
-            if title:
-                title_fd, title_temp_path = tempfile.mkstemp(suffix=".txt")
-                with os.fdopen(title_fd, "w", encoding="utf-8") as f:
-                    f.write(title)
-                cmd.extend(["--title", title_temp_path])
-                
-            if desc_path:
-                cmd.extend(["--description", desc_path])
-                
-            self.pack_worker = MdictCliWorker(cmd[1:])
-            self.pack_worker.log_msg.connect(self.log_output.append)
-            self.pack_worker.finished.connect(self.on_pack_success)
-            self.pack_worker.error.connect(self.on_pack_error)
-            
-            def _cleanup_title_temp():
-                if title_temp_path and os.path.exists(title_temp_path):
-                    os.remove(title_temp_path)
-            
-            self.pack_worker.finished.connect(_cleanup_title_temp)
-            self.pack_worker.error.connect(_cleanup_title_temp)
-            self.pack_worker.finished.connect(_cleanup_and_finish)
-            self.pack_worker.error.connect(_cleanup_and_finish)
-            
-            if hasattr(self, 'active_workers'):
-                self.active_workers.append(self.pack_worker)
-            
-            self.lock_ui()    
-            self.pack_worker.start()
-            
     def on_pack_success(self, message):
         # Reset the range to normal and fill the bar to 100%
         if hasattr(self, 'progress'):
             self.progress.setRange(0, 100)
             self.progress.setValue(100)
             
+        self.log_output.append(escape(message))
         QMessageBox.information(self, "Success", message)
 
     def on_pack_error(self, err_msg):
@@ -944,6 +1158,7 @@ class MdictStudio(QMainWindow):
             self.progress.setRange(0, 100)
             self.progress.setValue(0)
             
+        self.log_output.append(f"<p>ERROR: {escape(err_msg)}</p>")
         QMessageBox.critical(self, "Pack Failed", err_msg)
 
     def run_pack_mdd(self):
@@ -971,70 +1186,7 @@ class MdictStudio(QMainWindow):
         # Ensure it ends with .mdd
         if not dst.lower().endswith(".mdd"):
             dst += ".mdd"
-        # --------------------------------------------------------
-
-        selected_style = "mdxbuilder" if self.sort_style_group.checkedId() == 1 else "mdict-utils"
-        title = self.meta_title.text().strip() if hasattr(self, 'meta_title') else ''
-        desc_path = self.meta_desc.text().strip() if hasattr(self, 'meta_desc') else ''
-        desc_content = ""
-        
-        if desc_path and os.path.exists(desc_path):
-            with open(desc_path, "r", encoding="utf-8") as f:
-                desc_content = f.read()
-
-        self.progress.setRange(0, 0)
-
-        # Initialize temp path before branches to prevent UnboundLocalError during cleanup
-        title_temp_path = None
-
-        if HAVE_CUSTOM_WRITER:
-            self.log_output.append(f"Starting native Python MDD packing ({selected_style} sort)...")
-            self.mdd_worker = PythonPackWorker(
-                input_path=src, output_path=dst, sort_style=selected_style,
-                is_mdd=True, title=title, description=desc_content,
-            )
-        else:
-            self.log_output.append("mdict-utils native import failed. Falling back to Shell mode...")
-            args = ["-a", src, dst]
-            
-            # Same issue as run_pack_mdx: --title expects a FILE PATH the CLI
-            # reads internally, not literal text - write it to a temp file first.
-            if title:
-                title_fd, title_temp_path = tempfile.mkstemp(suffix=".txt")
-                with os.fdopen(title_fd, "w", encoding="utf-8") as f:
-                    f.write(title)
-                args.extend(["--title", title_temp_path])
-                
-            if desc_path:
-                args.extend(["--description", desc_path])
-                
-            self.mdd_worker = MdictCliWorker(args)
-
-        self.mdd_worker.finished.connect(self.on_pack_success)
-        self.mdd_worker.error.connect(self.on_pack_error)
-        if hasattr(self.mdd_worker, 'log_msg'):
-            self.mdd_worker.log_msg.connect(self.log_output.append)
-
-        def _cleanup_title_temp():
-            if title_temp_path and os.path.exists(title_temp_path):
-                os.remove(title_temp_path)
-
-        self.mdd_worker.finished.connect(_cleanup_title_temp)
-        self.mdd_worker.error.connect(_cleanup_title_temp)
-
-        def _cleanup():
-            if hasattr(self, 'active_workers') and self.mdd_worker in self.active_workers:
-                self.active_workers.remove(self.mdd_worker)
-            self.unlock_ui()
-
-        self.mdd_worker.finished.connect(_cleanup)
-        self.mdd_worker.error.connect(_cleanup)
-        
-        if hasattr(self, 'active_workers'):
-            self.active_workers.append(self.mdd_worker)
-            
-        self.lock_ui()
-        self.mdd_worker.start()
+        self.start_pack_worker(src, dst, is_mdd=True)
 
     def run_unpack(self):
         src = self.unpack_src.text()
