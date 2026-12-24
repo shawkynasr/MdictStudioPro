@@ -40,3 +40,146 @@ jobs:
 
       - name: Package and verify the disk image
         shell: bash
+        run: |
+          set -euo pipefail
+          app="Mdict Studio Pro.app"
+          dmg="MdictStudioPro-macOS-arm64.dmg"
+          stage="$(mktemp -d "$RUNNER_TEMP/dmg-source.XXXXXX")"
+          ditto "dist/$app" "$stage/$app"
+
+          # Pass the parent folder so the DMG contains the complete app bundle.
+          # Skip Finder automation on CI. Fall back to a native image if necessary.
+          if (command -v create-dmg >/dev/null || brew install create-dmg) &&
+             create-dmg \
+               --skip-jenkins \
+               --volname "Mdict Studio Pro" \
+               --volicon "assets/AppIcon.icns" \
+               --app-drop-link 450 200 \
+               "$dmg" "$stage"; then
+            echo "Created the disk image with create-dmg."
+          else
+            echo "::warning::create-dmg unavailable or failed. Building a plain image with hdiutil."
+            plain="$(mktemp -d "$RUNNER_TEMP/dmg-plain.XXXXXX")"
+            ditto "dist/$app" "$plain/$app"
+            ln -s /Applications "$plain/Applications"
+            hdiutil create -ov -format UDZO -volname "Mdict Studio Pro" -srcfolder "$plain" "$dmg"
+          fi
+
+          test -s "$dmg"
+          hdiutil verify "$dmg"
+          mount_dir="$(mktemp -d "$RUNNER_TEMP/dmg-check.XXXXXX")"
+          hdiutil attach -readonly -nobrowse -mountpoint "$mount_dir" "$dmg"
+          trap 'hdiutil detach "$mount_dir"' EXIT
+          test -L "$mount_dir/Applications"
+          test -f "$mount_dir/$app/Contents/Info.plist"
+          test -x "$mount_dir/$app/Contents/MacOS/Mdict Studio Pro"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: MdictStudioPro-macOS-arm64
+          path: MdictStudioPro-macOS-arm64.dmg
+          if-no-files-found: error
+          compression-level: 0
+
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          architecture: x64
+          cache: pip
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Build Windows executable
+        run: python build.py
+
+      - name: Zip the build output
+        shell: pwsh
+        run: |
+          if (-not (Test-Path -LiteralPath 'dist/Mdict Studio Pro/Mdict Studio Pro.exe' -PathType Leaf)) {
+            throw 'The Windows executable is missing.'
+          }
+          Compress-Archive -Path 'dist/Mdict Studio Pro/*' -DestinationPath 'MdictStudioPro-Windows-x64.zip'
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: MdictStudioPro-Windows-x64
+          path: MdictStudioPro-Windows-x64.zip
+          if-no-files-found: error
+          compression-level: 0
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.11"
+          architecture: x64
+          cache: pip
+
+      - name: Install system libraries for PyQt6
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libegl1 libxkbcommon0 libxkbcommon-x11-0 libdbus-1-3 \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
+            libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Build Linux application
+        run: python build.py
+
+      - name: Package as tar.gz
+        run: |
+          test -x "dist/Mdict Studio Pro/Mdict Studio Pro"
+          tar -czf MdictStudioPro-Linux-x64.tar.gz -C dist "Mdict Studio Pro"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: MdictStudioPro-Linux-x64
+          path: MdictStudioPro-Linux-x64.tar.gz
+          if-no-files-found: error
+          compression-level: 0
+
+  release:
+    needs: [build-macos, build-windows, build-linux]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+
+      - name: Create draft release with all three packages
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: ${{ github.ref_name }}
+          draft: true
+          generate_release_notes: true
+          fail_on_unmatched_files: true
+          files: |
+            artifacts/MdictStudioPro-macOS-arm64/MdictStudioPro-macOS-arm64.dmg
+            artifacts/MdictStudioPro-Windows-x64/MdictStudioPro-Windows-x64.zip
+            artifacts/MdictStudioPro-Linux-x64/MdictStudioPro-Linux-x64.tar.gz
+          body: |
+            The macOS package is for Apple Silicon (arm64).
+            An Intel Mac build, if available, is attached separately as `MdictStudioPro-macOS-x86_64.dmg`.
