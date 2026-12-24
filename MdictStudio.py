@@ -33,7 +33,7 @@ from mdict_utils.writer import MDictWriter as MDictUtilsWriter
 
 from base_plugin import BaseConverterPlugin
 
-PACK_REVISION = "Patch V3"
+PACK_REVISION = "Patch V3.1"
 
 # ==========================================================
 # PLUGIN MANAGER
@@ -129,12 +129,12 @@ SOURCE_ENCODINGS = ("utf-8", "utf-16le", "big5", "gb18030", "gbk")
 DESCRIPTION_ENCODINGS = ("Auto", "Same as source", *SOURCE_ENCODINGS, "utf-16be")
 
 
-def read_pack_description(path, source_encoding, choice="Auto"):
+def read_pack_description(path, source_encoding, choice="Auto", *, as_entry=False):
     if not Path(path).is_file():
         raise ValueError(f"Missing description file: {path}")
     with open(path, "rb") as file:
-        raw = file.read(MAX_PACK_HEADER_BYTES * 2 + 1)
-    if len(raw) > MAX_PACK_HEADER_BYTES * 2:
+        raw = file.read() if as_entry else file.read(MAX_PACK_HEADER_BYTES * 2 + 1)
+    if not as_entry and len(raw) > MAX_PACK_HEADER_BYTES * 2:
         raise ValueError("Description is too large for the 64 KiB Studio header. "
                          "Use a summary and keep the full HTML in a dictionary entry.")
     if choice == "Same as source":
@@ -174,7 +174,33 @@ def read_pack_description(path, source_encoding, choice="Auto"):
                                  "Select UTF-8 or UTF-16LE explicitly.")
     else:
         text = raw.decode(choice, errors="strict")
+    if as_entry:
+        if not text.strip() or "\0" in text:
+            raise ValueError("The guide must contain nonempty text without NUL characters.")
+        return text
     return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def guide_summary(key):
+    if not key.strip() or not any(c.isalnum() for c in key) or not key.isprintable():
+        raise ValueError("Enter a printable guide headword containing letters or numbers.")
+    return f"Search for {escape(key, quote=False)} in this dictionary to read the full guide."
+
+
+def add_guide(records, key, text, encoding):
+    # Check for duplicate lookups under either of Studio's sort modes.
+    strip = re.compile("[%s ]+" % re.escape(string.punctuation))
+    def canonical(word):
+        return strip.sub("", word.casefold())
+    normalized = canonical(key)
+    if any(canonical(item["key"]) == normalized for item in records):
+        raise ValueError("Guide headword already exists. Choose another headword.")
+    try:
+        key.encode(encoding)
+        body = text.encode(encoding)
+    except UnicodeEncodeError as exc:
+        raise ValueError(f"Guide cannot be stored in {encoding}. Convert the dictionary source to UTF-8 first.") from exc
+    records.append(dict(key=key, source=io.BytesIO(body), pos=0, size=len(body) + 1))
 
 
 def _read_exact(stream, count):
@@ -189,7 +215,7 @@ def _header(stream, is_mdd, encoding):
     if size > MAX_PACK_HEADER_BYTES:
         raise ValueError(f"Header is {size:,} bytes including escaped metadata. "
                          f"Studio allows {MAX_PACK_HEADER_BYTES:,} bytes. "
-                         "Shorten the title or use a summary and store full HTML in an entry.")
+                         "Shorten the title or select Store full description as an MDX entry.")
     if size < 4 or size % 2:
         raise ValueError("Invalid UTF-16LE header length.")
     data = _read_exact(stream, size)
@@ -405,7 +431,7 @@ class PythonPackWorker(QThread):
 
     def __init__(self, input_path, output_path, sort_style, is_mdd=False,
                  encoding="utf-8", title="", description_path="",
-                 key_size=32*1024, record_size=64*1024, description_encoding="Auto"):
+                 key_size=32*1024, record_size=64*1024, description_encoding="Auto", guide_key=None):
         super().__init__()
         self.input_path = input_path
         self.output_path = output_path
@@ -415,6 +441,7 @@ class PythonPackWorker(QThread):
         self.title = title
         self.description_path = description_path
         self.description_encoding = description_encoding
+        self.guide_key = guide_key.strip() if guide_key is not None else None
         self.key_size = key_size
         self.record_size = record_size
 
@@ -441,7 +468,13 @@ class PythonPackWorker(QThread):
         metadata_stamp = None
         if self.description_path:
             metadata_stamp = _signature(Path(self.description_path).stat())
-            description = read_pack_description(self.description_path, self.encoding, self.description_encoding)
+            description = read_pack_description(self.description_path, self.encoding, self.description_encoding,
+                                                as_entry=self.guide_key is not None)
+        if self.guide_key is not None:
+            if self.is_mdd or not self.description_path:
+                raise ValueError("Select a Description File for the MDX guide entry.")
+            guide_body = description
+            description = guide_summary(self.guide_key)
         encoding = "utf-8" if self.is_mdd or self.encoding in ("utf-16le", "gb18030") else self.encoding
         options = dict(title=self.title, description=description, encoding=encoding, is_mdd=self.is_mdd,
                        key_size=self.key_size, record_size=self.record_size)
@@ -458,6 +491,9 @@ class PythonPackWorker(QThread):
                     self.log_msg.emit(f"Converting {self.encoding} source to UTF-8 for MDX output.")
                 self.log_msg.emit("Checking entries and indexing source text...")
                 items, stamp = _index_text(src, self.encoding, stack)
+                if self.guide_key is not None:
+                    add_guide(items, self.guide_key, guide_body, encoding)
+                    self.log_msg.emit(f"Added one guide entry: {escape(self.guide_key)}")
             count = len(items)
             writer = MDictWriterCustomSort(items, sort_style=self.sort_style, **options)
             if not self.is_mdd:
@@ -819,6 +855,15 @@ class MdictStudio(QMainWindow):
         self.desc_encoding.addItems(DESCRIPTION_ENCODINGS)
         self.desc_encoding.setToolTip("For BOM-less legacy files select the description encoding explicitly.")
         form_meta.addRow("Description Encoding:", self.desc_encoding)
+        self.store_guide = QCheckBox("Store full description as an MDX entry")
+        self.store_guide.setToolTip("Adds one searchable MDX entry and a short header. MDD skips this description.")
+        self.guide_name = QLineEdit("Dictionary Guide")
+        self.guide_name.setEnabled(False)
+        self.store_guide.toggled.connect(self.guide_name.setEnabled)
+        guide_row = QHBoxLayout()
+        guide_row.addWidget(self.store_guide)
+        guide_row.addWidget(self.guide_name)
+        form_meta.addRow("Guide headword:", guide_row)
         self.desc_preview = QLabel("For files without a BOM, select the correct description encoding.")
         self.desc_preview.setTextFormat(Qt.TextFormat.PlainText)
         self.desc_preview.setWordWrap(True)
@@ -828,7 +873,8 @@ class MdictStudio(QMainWindow):
         self.preview_timer.setInterval(300)
         self.preview_timer.timeout.connect(self.preview_description)
         for signal in (self.meta_desc.findChild(QLineEdit).textChanged, self.desc_encoding.currentTextChanged,
-                       self.pack_encoding.currentTextChanged, self.meta_title.textChanged):
+                       self.pack_encoding.currentTextChanged, self.meta_title.textChanged,
+                       self.store_guide.toggled, self.guide_name.textChanged):
             signal.connect(lambda *_: self.preview_timer.start())
         grp_meta.setLayout(form_meta)
         layout.addWidget(grp_meta)
@@ -1082,11 +1128,17 @@ class MdictStudio(QMainWindow):
             if path and not Path(path).is_file():
                 raise ValueError("Choose an existing description file.")
             source = self.pack_encoding.currentText()
-            text = read_pack_description(path, source, self.desc_encoding.currentText()) if path else ""
+            if self.store_guide.isChecked():
+                if not path:
+                    raise ValueError("Choose the full Description File.")
+                text = guide_summary(self.guide_name.text().strip())
+            else:
+                text = read_pack_description(path, source, self.desc_encoding.currentText()) if path else ""
             options = dict(title=self.meta_title.text().strip(), description=text,
                            encoding="utf-8" if source in ("utf-16le", "gb18030") else source, is_mdd=False)
             header = preview_header(options)
-            preview = " ".join(text.split())[:65]
+            preview = ("+1 guide entry. MDD skips description." if self.store_guide.isChecked()
+                       else " ".join(text.split())[:65])
             self.desc_preview.setText(f"MDX {len(header):,} / {MAX_PACK_HEADER_BYTES:,} bytes  {preview}")
         except Exception as error:
             self.desc_preview.setText(str(error)[:180])
@@ -1125,7 +1177,8 @@ class MdictStudio(QMainWindow):
             is_mdd=is_mdd,
             encoding=encoding,
             title=self.meta_title.text().strip(),
-            description_path=self.meta_desc.text().strip(),
+            description_path="" if is_mdd and self.store_guide.isChecked() else self.meta_desc.text().strip(),
+            guide_key=self.guide_name.text() if self.store_guide.isChecked() and not is_mdd else None,
             description_encoding=self.desc_encoding.currentText(),
         )
         worker.log_msg.connect(self.log_output.append)
