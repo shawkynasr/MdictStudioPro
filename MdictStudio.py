@@ -33,7 +33,7 @@ from mdict_utils.writer import MDictWriter as MDictUtilsWriter
 
 from base_plugin import BaseConverterPlugin
 
-PACK_REVISION = "Patch V3.1"
+APP_VERSION = "2.2.0"
 
 # ==========================================================
 # PLUGIN MANAGER
